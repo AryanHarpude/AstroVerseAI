@@ -1,7 +1,9 @@
+
 import time
 import requests
 
 from datetime import datetime, timedelta
+from typing import Dict, Tuple, Optional
 
 
 # ============================================================
@@ -9,6 +11,75 @@ from datetime import datetime, timedelta
 # ============================================================
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+REQUEST_TIMEOUT = 20
+
+# Weather cache duration: 15 minutes
+WEATHER_CACHE_TTL_SECONDS = 15 * 60
+
+# In-memory weather cache
+_weather_cache: Dict[
+    Tuple,
+    Tuple[float, Dict]
+] = {}
+
+
+# ============================================================
+# WEATHER CACHE FUNCTIONS
+# ============================================================
+
+def _get_weather_cache_key(
+    latitude: float,
+    longitude: float,
+    date: str,
+    start_hour: int,
+    end_hour: int
+) -> Tuple:
+
+    return (
+        round(float(latitude), 4),
+        round(float(longitude), 4),
+        date,
+        start_hour,
+        end_hour,
+    )
+
+
+def _get_cached_weather(
+    cache_key: Tuple
+) -> Optional[Dict]:
+
+    cached = _weather_cache.get(cache_key)
+
+    if cached is None:
+        return None
+
+    created_at, data = cached
+
+    if time.time() - created_at >= WEATHER_CACHE_TTL_SECONDS:
+        _weather_cache.pop(cache_key, None)
+        return None
+
+    print("[Open-Meteo] Using cached weather data.")
+
+    return data
+
+
+def _set_cached_weather(
+    cache_key: Tuple,
+    data: Dict
+) -> None:
+
+    _weather_cache[cache_key] = (
+        time.time(),
+        data,
+    )
+
+
+def clear_weather_cache() -> None:
+    """Clear the in-memory weather cache."""
+
+    _weather_cache.clear()
 
 
 # ============================================================
@@ -22,17 +93,29 @@ def get_weather_data(
     start_hour: int = 20,
     end_hour: int = 24
 ):
+
     """
     Fetch hourly weather data for a specific date
     and observation window.
 
-    Used by the A-MARS recommendation engine.
+    Uses in-memory caching and retry handling.
 
-    Includes retry handling for temporary
-    Open-Meteo API failures.
+    The A-MARS response structure remains unchanged.
     """
 
-    url = OPEN_METEO_URL
+    cache_key = _get_weather_cache_key(
+        latitude,
+        longitude,
+        date,
+        start_hour,
+        end_hour
+    )
+
+    # Check cache first
+    cached_data = _get_cached_weather(cache_key)
+
+    if cached_data is not None:
+        return cached_data
 
     params = {
         "latitude": latitude,
@@ -51,7 +134,6 @@ def get_weather_data(
     # API REQUEST WITH RETRY
     # ========================================================
 
-    data = None
     last_error = None
 
     for attempt in range(3):
@@ -59,14 +141,20 @@ def get_weather_data(
         try:
 
             response = requests.get(
-                url,
+                OPEN_METEO_URL,
                 params=params,
-                timeout=20
+                timeout=REQUEST_TIMEOUT
             )
 
             response.raise_for_status()
 
             data = response.json()
+
+            # Cache only successful responses
+            _set_cached_weather(
+                cache_key,
+                data
+            )
 
             break
 
@@ -74,28 +162,53 @@ def get_weather_data(
 
             last_error = error
 
+            status_code = (
+                error.response.status_code
+                if error.response is not None
+                else None
+            )
+
             print(
                 f"[Open-Meteo] Request failed "
                 f"(attempt {attempt + 1}/3): "
                 f"{error}"
             )
 
-            if attempt < 2:
+            if attempt == 2:
+                raise last_error
 
-                wait_seconds = 2 ** attempt
+            # Respect Retry-After for HTTP 429
+            if status_code == 429:
 
-                print(
-                    f"[Open-Meteo] Retrying in "
-                    f"{wait_seconds} second(s)..."
+                retry_after = (
+                    error.response.headers.get(
+                        "Retry-After"
+                    )
                 )
 
-                time.sleep(
-                    wait_seconds
-                )
+                try:
+                    wait_seconds = float(
+                        retry_after
+                    ) if retry_after else 30 * (attempt + 1)
+
+                except (TypeError, ValueError):
+                    wait_seconds = 30 * (attempt + 1)
 
             else:
 
-                raise last_error
+                wait_seconds = 2 ** attempt
+
+            wait_seconds = min(
+                max(wait_seconds, 1),
+                60
+            )
+
+            print(
+                f"[Open-Meteo] Retrying in "
+                f"{wait_seconds} second(s)..."
+            )
+
+            time.sleep(wait_seconds)
 
     # ========================================================
     # EXTRACT HOURLY DATA
@@ -105,45 +218,26 @@ def get_weather_data(
 
     selected_data = []
 
-    for i, time_value in enumerate(
-        hourly["time"]
-    ):
-
-        # ----------------------------------------------------
-        # Example:
-        # 2026-09-07T20:00
-        # ----------------------------------------------------
+    for i, time_value in enumerate(hourly["time"]):
 
         hour = int(
-            time_value
-            .split("T")[1]
-            .split(":")[0]
+            time_value.split("T")[1].split(":")[0]
         )
 
-        if (
-            start_hour
-            <= hour
-            < end_hour
-        ):
+        if start_hour <= hour < end_hour:
 
-            visibility_m = (
-                hourly["visibility"][i]
-            )
+            visibility_m = hourly["visibility"][i]
 
             selected_data.append({
 
                 "time": time_value,
 
                 "cloud_cover": (
-                    hourly[
-                        "cloud_cover"
-                    ][i]
+                    hourly["cloud_cover"][i]
                 ),
 
                 "humidity": (
-                    hourly[
-                        "relative_humidity_2m"
-                    ][i]
+                    hourly["relative_humidity_2m"][i]
                 ),
 
                 "visibility_km": round(
@@ -177,11 +271,9 @@ def get_current_weather_data(
     longitude: float,
     observation_hours: int = 4
 ):
-    """
-    Fetch fresh weather data starting from
-    the current local hour.
 
-    Used by the live A-MARS application.
+    """
+    Fetch weather data starting from the current local hour.
 
     If the observation window crosses midnight,
     data from the next day is also fetched.
@@ -189,9 +281,7 @@ def get_current_weather_data(
 
     now = datetime.now()
 
-    current_date = now.strftime(
-        "%Y-%m-%d"
-    )
+    current_date = now.strftime("%Y-%m-%d")
 
     current_hour = now.hour
 
@@ -199,11 +289,7 @@ def get_current_weather_data(
     # CASE 1: ENOUGH HOURS REMAIN TODAY
     # ========================================================
 
-    if (
-        current_hour
-        + observation_hours
-        <= 24
-    ):
+    if current_hour + observation_hours <= 24:
 
         return get_weather_data(
 
@@ -215,10 +301,7 @@ def get_current_weather_data(
 
             start_hour=current_hour,
 
-            end_hour=(
-                current_hour
-                + observation_hours
-            )
+            end_hour=current_hour + observation_hours
         )
 
     # ========================================================
@@ -226,11 +309,8 @@ def get_current_weather_data(
     # ========================================================
 
     tomorrow = (
-        now
-        + timedelta(days=1)
-    ).strftime(
-        "%Y-%m-%d"
-    )
+        now + timedelta(days=1)
+    ).strftime("%Y-%m-%d")
 
     today_data = get_weather_data(
 
@@ -247,11 +327,7 @@ def get_current_weather_data(
 
     remaining_hours = (
         observation_hours
-        - len(
-            today_data[
-                "observation_hours"
-            ]
-        )
+        - len(today_data["observation_hours"])
     )
 
     tomorrow_data = get_weather_data(
@@ -268,21 +344,9 @@ def get_current_weather_data(
     )
 
     combined_hours = (
-
-        today_data[
-            "observation_hours"
-        ]
-
-        +
-
-        tomorrow_data[
-            "observation_hours"
-        ]
+        today_data["observation_hours"]
+        + tomorrow_data["observation_hours"]
     )
-
-    # ========================================================
-    # RETURN COMBINED DATA
-    # ========================================================
 
     return {
 
@@ -306,13 +370,9 @@ if __name__ == "__main__":
 
     longitude = 73.8567
 
-    print(
-        "A-MARS Live Weather Test"
-    )
+    print("A-MARS Live Weather Test")
 
-    print(
-        "--------------------------------"
-    )
+    print("--------------------------------")
 
     data = get_current_weather_data(
 
@@ -323,47 +383,26 @@ if __name__ == "__main__":
         observation_hours=4
     )
 
-    print(
-        "Date:",
-        data["date"]
-    )
+    print("Date:", data["date"])
 
     print(
         "Observation Hours:",
-        len(
-            data[
-                "observation_hours"
-            ]
-        )
+        len(data["observation_hours"])
     )
 
-    print(
-        "--------------------------------"
-    )
+    print("--------------------------------")
 
-    for hour in data[
-        "observation_hours"
-    ]:
+    for hour in data["observation_hours"]:
 
         print(
-
             hour["time"],
-
             "→ Cloud:",
-
             hour["cloud_cover"],
-
             "%",
-
             "| Humidity:",
-
             hour["humidity"],
-
             "%",
-
             "| Visibility:",
-
             hour["visibility_km"],
-
             "km"
         )
